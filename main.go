@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -19,13 +21,15 @@ import (
 )
 
 type PageData struct {
-	EnvVars        []EnvVar
-	DBStatus       StatusInfo
-	RedisStatus    StatusInfo
-	Uptime         string
-	MemoryUsed     string
-	ECSInfo        *ECSInfo
-	ECSError       string
+	EnvVars     []EnvVar
+	DBStatus    StatusInfo
+	RedisStatus StatusInfo
+	Uptime      string
+	MemoryUsed  string
+	Resources   ContainerResources
+	RootDisk    DiskInfo
+	ECSInfo     *ECSInfo
+	ECSError    string
 }
 
 type EnvVar struct {
@@ -134,6 +138,169 @@ func getMemoryUsed() string {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return fmt.Sprintf("%.2f MB (Alloc) / %.2f MB (Sys)", float64(m.Alloc)/1024/1024, float64(m.Sys)/1024/1024)
+}
+
+type ContainerResources struct {
+	CPUCores     string
+	CPUSource    string
+	MemoryLimit  string
+	MemorySource string
+	MemoryUsage  string
+}
+
+func readTrim(path string) (string, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+func formatBytes(n uint64) string {
+	const mb = 1024 * 1024
+	if n >= 1024*mb {
+		return fmt.Sprintf("%.2f GB", float64(n)/1024/mb)
+	}
+	return fmt.Sprintf("%.0f MB", float64(n)/mb)
+}
+
+// hostMemTotal reads MemTotal from /proc/meminfo.
+func hostMemTotal() (uint64, bool) {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				if kb, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+					return kb * 1024, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func getContainerResources() ContainerResources {
+	res := ContainerResources{
+		CPUCores:  fmt.Sprintf("%d", runtime.NumCPU()),
+		CPUSource: "host (no cgroup CPU limit)",
+	}
+
+	// CPU limit: cgroup v2, then v1.
+	if v, ok := readTrim("/sys/fs/cgroup/cpu.max"); ok {
+		f := strings.Fields(v)
+		if len(f) == 2 && f[0] != "max" {
+			q, err1 := strconv.ParseFloat(f[0], 64)
+			p, err2 := strconv.ParseFloat(f[1], 64)
+			if err1 == nil && err2 == nil && p > 0 {
+				res.CPUCores = strconv.FormatFloat(q/p, 'f', 2, 64)
+				res.CPUSource = "cgroup v2 cpu.max"
+			}
+		}
+	} else if qs, ok := readTrim("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"); ok {
+		ps, _ := readTrim("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+		q, err1 := strconv.ParseFloat(qs, 64)
+		p, err2 := strconv.ParseFloat(ps, 64)
+		if err1 == nil && err2 == nil && q > 0 && p > 0 {
+			res.CPUCores = strconv.FormatFloat(q/p, 'f', 2, 64)
+			res.CPUSource = "cgroup v1 cfs quota"
+		}
+	}
+
+	// Memory limit: cgroup v2, then v1, then host.
+	var limit uint64
+	if v, ok := readTrim("/sys/fs/cgroup/memory.max"); ok && v != "max" {
+		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+			limit = n
+			res.MemorySource = "cgroup v2 memory.max"
+		}
+	} else if v, ok := readTrim("/sys/fs/cgroup/memory/memory.limit_in_bytes"); ok {
+		// v1 reports a huge number when unlimited.
+		if n, err := strconv.ParseUint(v, 10, 64); err == nil && n < 1<<62 {
+			limit = n
+			res.MemorySource = "cgroup v1 memory.limit_in_bytes"
+		}
+	}
+	if limit == 0 {
+		if n, ok := hostMemTotal(); ok {
+			limit = n
+			res.MemorySource = "host /proc/meminfo (no cgroup memory limit)"
+		}
+	}
+	if limit > 0 {
+		res.MemoryLimit = formatBytes(limit)
+	} else {
+		res.MemoryLimit = "unknown"
+		res.MemorySource = "unavailable"
+	}
+
+	// Current usage of the container.
+	usage, ok := readTrim("/sys/fs/cgroup/memory.current")
+	if !ok {
+		usage, ok = readTrim("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+	}
+	if ok {
+		if n, err := strconv.ParseUint(usage, 10, 64); err == nil {
+			res.MemoryUsage = formatBytes(n)
+		}
+	}
+	if res.MemoryUsage == "" {
+		res.MemoryUsage = "unknown"
+	}
+	return res
+}
+
+type DiskInfo struct {
+	Available string
+	Total     string
+	Used      string
+	FSType    string
+	Device    string
+	Error     string
+}
+
+// rootMount returns the device and fs type of the "/" mount as seen from
+// inside this mount namespace (the last matching entry wins, as later
+// mounts shadow earlier ones).
+func rootMount() (device, fstype string) {
+	data, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && f[1] == "/" {
+			device, fstype = f[0], f[2]
+		}
+	}
+	return
+}
+
+// getRootDisk reports space on the container's root filesystem. statfs on "/"
+// inside a container reports the filesystem backing the writable layer
+// (e.g. the overlay upperdir / Fargate ephemeral storage), which is the space
+// the app can actually write to. Bavail is used for "available" since it
+// excludes blocks reserved for root.
+func getRootDisk() DiskInfo {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/", &st); err != nil {
+		return DiskInfo{Error: fmt.Sprintf("statfs failed: %v", err)}
+	}
+	bs := uint64(st.Bsize)
+	total := st.Blocks * bs
+	avail := st.Bavail * bs
+	used := (st.Blocks - st.Bfree) * bs
+	dev, fstype := rootMount()
+	return DiskInfo{
+		Available: formatBytes(avail),
+		Total:     formatBytes(total),
+		Used:      formatBytes(used),
+		FSType:    fstype,
+		Device:    dev,
+	}
 }
 
 func getECSInfo() (*ECSInfo, string) {
@@ -337,6 +504,44 @@ var tmpl = template.Must(template.New("page").Parse(`<!DOCTYPE html>
   </div>
 
   <div class="card">
+    <h2>Container Resources</h2>
+    <div class="metric-grid">
+      <div class="metric">
+        <div class="metric-label">Available CPU Cores</div>
+        <div class="metric-value">{{.Resources.CPUCores}}</div>
+        <div class="svc-msg">{{.Resources.CPUSource}}</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">Available Memory</div>
+        <div class="metric-value">{{.Resources.MemoryLimit}}</div>
+        <div class="svc-msg">{{.Resources.MemorySource}}</div>
+      </div>
+    </div>
+    <table style="margin-top:1rem">
+      <tr><th>Container Memory In Use</th><td>{{.Resources.MemoryUsage}}</td></tr>
+    </table>
+    <h2 style="margin-top:1.5rem">Root Volume (/)</h2>
+    {{if .RootDisk.Error}}
+      <div class="svc-status"><div class="dot dot-gray"></div><span class="svc-msg">{{.RootDisk.Error}}</span></div>
+    {{else}}
+      <div class="metric-grid">
+        <div class="metric">
+          <div class="metric-label">Available Space</div>
+          <div class="metric-value">{{.RootDisk.Available}}</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Total Size</div>
+          <div class="metric-value">{{.RootDisk.Total}}</div>
+        </div>
+      </div>
+      <table style="margin-top:1rem">
+        <tr><th>Used</th><td>{{.RootDisk.Used}}</td></tr>
+        <tr><th>Filesystem</th><td>{{if .RootDisk.FSType}}{{.RootDisk.FSType}} ({{.RootDisk.Device}}){{else}}<span class="empty">unknown</span>{{end}}</td></tr>
+      </table>
+    {{end}}
+  </div>
+
+  <div class="card">
     <h2>ECS Container Metadata</h2>
     {{if .ECSError}}
       <div class="svc-status">
@@ -373,6 +578,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		RedisStatus: checkRedis(),
 		Uptime:      getUptime(),
 		MemoryUsed:  getMemoryUsed(),
+		Resources:   getContainerResources(),
+		RootDisk:    getRootDisk(),
 		ECSInfo:     ecsInfo,
 		ECSError:    ecsErr,
 	}
