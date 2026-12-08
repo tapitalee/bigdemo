@@ -12,11 +12,23 @@ func TestGetEnvVars(t *testing.T) {
 	// Set one env var to verify it's picked up
 	os.Setenv("TAP_APP_NAME", "test-app")
 	defer os.Unsetenv("TAP_APP_NAME")
+	os.Setenv("TAP_ZZ_EXTRA", "extra-value")
+	defer os.Unsetenv("TAP_ZZ_EXTRA")
 
 	vars := getEnvVars()
 
-	if len(vars) != 5 {
-		t.Fatalf("expected 5 env vars, got %d", len(vars))
+	if len(vars) < 6 {
+		t.Fatalf("expected at least 6 env vars, got %d", len(vars))
+	}
+
+	foundExtra := false
+	for _, v := range vars[5:] {
+		if v.Name == "TAP_ZZ_EXTRA" && v.Value == "extra-value" {
+			foundExtra = true
+		}
+	}
+	if !foundExtra {
+		t.Error("expected extra TAP_ZZ_EXTRA variable to be included")
 	}
 
 	expectedKeys := []string{

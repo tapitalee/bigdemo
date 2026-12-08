@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -60,10 +61,24 @@ func getEnvVars() []EnvVar {
 		"TAP_TEAM_NAME",
 	}
 	vars := make([]EnvVar, 0, len(keys))
+	// Variables that should never be displayed.
+	seen := map[string]bool{"TAP_BOUNCE_URL": true}
 	for _, k := range keys {
 		vars = append(vars, EnvVar{Name: k, Value: os.Getenv(k)})
+		seen[k] = true
 	}
-	return vars
+
+	// Include any other TAP_* variables present in the environment.
+	var extra []EnvVar
+	for _, kv := range os.Environ() {
+		name, value, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "TAP_") && !seen[name] {
+			extra = append(extra, EnvVar{Name: name, Value: value})
+			seen[name] = true
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool { return extra[i].Name < extra[j].Name })
+	return append(vars, extra...)
 }
 
 func checkDB() StatusInfo {
