@@ -9,10 +9,14 @@ jobs:
   deploy:
     concurrency: previewapps
     runs-on: ubuntu-latest
+    environment:
+      name: pr-${{ github.event.pull_request.number }}
+      url: ${{ steps.preview.outputs.url }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Create Preview app with Tapitalee
+        id: preview
         uses: tapitalee/ghactions/create-preview@main
         with:
           tapit-token: ${{ secrets.TAPIT_TOKEN_PREVIEW }}
